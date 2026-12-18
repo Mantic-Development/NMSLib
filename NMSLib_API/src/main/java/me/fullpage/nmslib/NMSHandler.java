@@ -22,7 +22,11 @@ import org.bukkit.util.Vector;
 
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 
 public interface NMSHandler {
 
@@ -40,6 +44,58 @@ public interface NMSHandler {
      * Sends a prepared group to one viewer, bundling it when the protocol supports bundles.
      */
     default void sendDisplayUpdates(Player viewer, Collection<PacketDisplay.Update> updates) { PacketDisplay.send(viewer, updates); }
+
+    static <T> CompletableFuture<T> failed(Throwable failure) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        future.completeExceptionally(failure);
+        return future;
+    }
+
+    /**
+     * Sends a prepared group and reports whether it was skipped, locally queued, or uncertain.
+     */
+    default PacketDisplay.DeliveryResult sendDisplayUpdatesWithOutcome(Player viewer, Collection<PacketDisplay.Update> updates) {
+        return PacketDisplay.sendWithOutcome(viewer, updates);
+    }
+
+    /**
+     * Captures and sends on the current viewer connection. Versioned transports may complete after channel promises.
+     */
+    default CompletionStage<PacketDisplay.DeliveryResult> sendDisplayUpdatesAsync(Player viewer, Collection<PacketDisplay.Update> updates) {
+        try {
+            return CompletableFuture.completedFuture(sendDisplayUpdatesWithOutcome(viewer, updates));
+        } catch (RuntimeException failure) {
+            return failed(failure);
+        }
+    }
+
+    /**
+     * The predicate must read only thread-safe captured session evidence. The default checks once before sending.
+     * A versioned transport can recheck it at its connection boundary and between packets in a batch.
+     */
+    default CompletionStage<PacketDisplay.DeliveryResult> sendDisplayUpdatesAsync(Player viewer,
+                                                                                  Collection<PacketDisplay.Update> updates, BooleanSupplier sessionCurrent) {
+        try {
+            if (!Objects.requireNonNull(sessionCurrent, "sessionCurrent").getAsBoolean())
+                return CompletableFuture.completedFuture(PacketDisplay.DeliveryResult.notSent());
+            return sendDisplayUpdatesAsync(viewer, updates);
+        } catch (RuntimeException failure) {
+            return failed(failure);
+        }
+    }
+
+    /**
+     * Sends literal title text on the captured viewer connection and reports the local packet-write outcome.
+     * The default is fail-closed because legacy handlers cannot fence a connection or observe channel promises.
+     */
+    default CompletionStage<PacketDisplay.DeliveryResult> sendTitleAsync(Player viewer, String title, String subtitle,
+                                                                         int fadeIn, int stay, int fadeOut, BooleanSupplier sessionCurrent) {
+        Objects.requireNonNull(viewer, "viewer");
+        Objects.requireNonNull(title, "title");
+        Objects.requireNonNull(subtitle, "subtitle");
+        Objects.requireNonNull(sessionCurrent, "sessionCurrent");
+        return CompletableFuture.completedFuture(PacketDisplay.DeliveryResult.notSent());
+    }
 
     /**
      * Prepares a client-only armor stand at the location, shown to nobody yet. Server thread only.

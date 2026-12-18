@@ -1,9 +1,11 @@
 package me.fullpage.nmslib.v26_2;
 
+import io.netty.channel.Channel;
 import io.papermc.paper.registry.RegistryAccess;
 import io.papermc.paper.registry.RegistryKey;
 import me.fullpage.nmslib.EnchantInfo;
 import me.fullpage.nmslib.NMSHandler;
+import me.fullpage.nmslib.PacketDisplay;
 import me.fullpage.nmslib.chunk.ChunkSource;
 import me.fullpage.nmslib.chunk.VirtualChunk;
 import me.fullpage.nmslib.packet.*;
@@ -16,6 +18,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.PathfinderMob;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.entity.projectile.FishingHook;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -45,11 +48,117 @@ import org.bukkit.util.Vector;
 
 import java.lang.reflect.Field;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 
 public final class NMSLib_V26_2 implements NMSHandler {
 
     public NMSLib_V26_2() {
         //((CraftMagicNumbers) CraftMagicNumbers.INSTANCE).getMappingsVersion();
+    }
+
+    private static CompletionStage<PacketDisplay.DeliveryResult> sendCapturedPacketsAsync(Player viewer,
+                                                                                          List<Object> packets, BooleanSupplier sessionCurrent) {
+        if (viewer == null || !viewer.isOnline() || packets.isEmpty())
+            return CompletableFuture.completedFuture(PacketDisplay.DeliveryResult.notSent());
+
+        ServerPlayer player = ((CraftPlayer) viewer).getHandle();
+        var listener = player.connection;
+        if (listener == null || listener.connection == null)
+            return CompletableFuture.completedFuture(PacketDisplay.DeliveryResult.notSent());
+        var connection = listener.connection;
+        Channel channel = connection.channel;
+        if (channel == null || !channel.isOpen())
+            return CompletableFuture.completedFuture(PacketDisplay.DeliveryResult.notSent());
+
+        CompletableFuture<PacketDisplay.DeliveryResult> result = new CompletableFuture<>();
+        try {
+            channel.eventLoop().execute(() -> {
+                if (!sessionCurrent(sessionCurrent) || !channel.isOpen() || connection.channel != channel || player.connection != listener
+                        || listener.connection != connection || connection.getPacketListener() != listener) {
+                    result.complete(PacketDisplay.DeliveryResult.notSent());
+                    return;
+                }
+                int[] counts = {0, 0, 0};
+                boolean[] dispatching = {true};
+                try {
+                    for (Object packet : packets) {
+                        if (!sessionCurrent(sessionCurrent)) {
+                            dispatching[0] = false;
+                            result.complete(counts[0] == 0 ? PacketDisplay.DeliveryResult.notSent()
+                                    : PacketDisplay.DeliveryResult.unknown(counts[0], counts[1]));
+                            return;
+                        }
+                        counts[0]++;
+                        counts[2]++;
+                        channel.writeAndFlush(packet).addListener(future -> {
+                            if (future.isSuccess()) counts[1]++;
+                            counts[2]--;
+                            if (!dispatching[0] && counts[2] == 0) completeDisplayResult(result, counts);
+                        });
+                    }
+                    dispatching[0] = false;
+                    if (counts[2] == 0) completeDisplayResult(result, counts);
+                } catch (RuntimeException failure) {
+                    dispatching[0] = false;
+                    result.complete(counts[0] == 0 ? PacketDisplay.DeliveryResult.notSent()
+                            : PacketDisplay.DeliveryResult.unknown(counts[0], counts[1]));
+                }
+            });
+        } catch (RuntimeException failure) {
+            result.complete(PacketDisplay.DeliveryResult.notSent());
+        }
+        return result;
+    }
+
+    private static void completeDisplayResult(CompletableFuture<PacketDisplay.DeliveryResult> result, int[] counts) {
+        result.complete(counts[1] == counts[0]
+                ? PacketDisplay.DeliveryResult.queued(counts[0])
+                : PacketDisplay.DeliveryResult.unknown(counts[0], counts[1]));
+    }
+
+    private static boolean sessionCurrent(BooleanSupplier current) {
+        try {
+            return current.getAsBoolean();
+        } catch (RuntimeException failure) {
+            return false;
+        }
+    }
+
+    @Override
+    public CompletionStage<PacketDisplay.DeliveryResult> sendDisplayUpdatesAsync(Player viewer, Collection<PacketDisplay.Update> updates) {
+        return sendDisplayUpdatesAsync(viewer, updates, () -> true);
+    }
+
+    @Override
+    public CompletionStage<PacketDisplay.DeliveryResult> sendDisplayUpdatesAsync(Player viewer,
+                                                                                 Collection<PacketDisplay.Update> updates, BooleanSupplier sessionCurrent) {
+        if (!Bukkit.isPrimaryThread())
+            throw new IllegalStateException("Display packets must be captured on the server thread");
+        Objects.requireNonNull(sessionCurrent, "sessionCurrent");
+        List<Object> packets = PacketDisplay.packetsFor(viewer, updates);
+        return sendCapturedPacketsAsync(viewer, packets, sessionCurrent);
+    }
+
+    @Override
+    public CompletionStage<PacketDisplay.DeliveryResult> sendTitleAsync(Player viewer, String title, String subtitle,
+                                                                        int fadeIn, int stay, int fadeOut, BooleanSupplier sessionCurrent) {
+        if (!Bukkit.isPrimaryThread())
+            throw new IllegalStateException("Title packets must be prepared on the server thread");
+        Objects.requireNonNull(title, "title");
+        Objects.requireNonNull(subtitle, "subtitle");
+        Objects.requireNonNull(sessionCurrent, "sessionCurrent");
+        if (title.length() > 2048 || subtitle.length() > 2048) throw new IllegalArgumentException("title text length");
+        if (fadeIn < 0 || fadeIn > 1200 || stay < 0 || stay > 1200 || fadeOut < 0 || fadeOut > 1200)
+            throw new IllegalArgumentException("title timing");
+        List<Object> packets = new ArrayList<>(3);
+        packets.add(new net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket(fadeIn, stay, fadeOut));
+        packets.add(new net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket(
+                net.minecraft.network.chat.Component.literal(title)));
+        packets.add(new net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket(
+                net.minecraft.network.chat.Component.literal(subtitle)));
+        return sendCapturedPacketsAsync(viewer, packets, sessionCurrent);
     }
 
     private static final net.minecraft.world.level.block.state.BlockState AIR_STATE = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();

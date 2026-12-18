@@ -7,7 +7,11 @@ import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
-import java.lang.reflect.*;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.*;
 
 /**
@@ -15,6 +19,8 @@ import java.util.*;
  * No entity is added to a world. Keep the model until all viewers have received its removal update.
  */
 public final class PacketDisplay {
+    private float scale = 1;
+    private int interpolation;
     private static Backend backend;
     private static String failure;
     private final Backend transport;
@@ -28,6 +34,34 @@ public final class PacketDisplay {
     private Location location;
     private String text;
     private ItemStack stack;
+
+    /**
+     * Captures only already-prepared packets for a viewer's current world. Server thread only.
+     */
+    public static List<Object> packetsFor(Player viewer, Collection<Update> updates) {
+        requireThread();
+        Objects.requireNonNull(updates, "updates");
+        if (viewer == null || !viewer.isOnline()) return Collections.emptyList();
+        List<Object> packets = new ArrayList<>();
+        World world = viewer.getWorld();
+        for (Update update : updates) if (update != null && update.world == world) packets.addAll(update.packets);
+        return Collections.unmodifiableList(packets);
+    }
+
+    /**
+     * Sends one ordered group to this viewer. Modern servers use bundle packets; old servers send the same ordered packets.
+     * Offline viewers and updates for a different world are skipped. Groups are split below the protocol's bundle limit.
+     */
+    public static void send(Player viewer, Collection<Update> updates) {
+        requireThread(); Objects.requireNonNull(updates, "updates");
+        if (viewer == null || !viewer.isOnline() || backend == null) return;
+        List<Object> packets = new ArrayList<>();
+        for (Update update : updates) if (update != null && update.world == viewer.getWorld()) packets.addAll(update.packets);
+        if (packets.isEmpty()) return;
+        try { backend.send(viewer, packets); }
+        catch (ReflectiveOperationException error) { throw new IllegalStateException("Cannot send packet display updates", error);
+        }
+    }
 
     private PacketDisplay(Backend transport, Location location, String text, ItemStack stack) throws ReflectiveOperationException {
         this.transport = transport; this.world = location.getWorld(); this.item = stack != null;
@@ -100,6 +134,21 @@ public final class PacketDisplay {
     public Update remove() { requireThread(); return remove; }
 
     /**
+     * Reports zero-write, locally queued, or uncertain packet delivery for one bounded update list.
+     */
+    public static DeliveryResult sendWithOutcome(Player viewer, Collection<Update> updates) {
+        requireThread();
+        Objects.requireNonNull(updates, "updates");
+        if (viewer == null || !viewer.isOnline() || backend == null)
+            return new DeliveryResult(DeliveryStatus.NOT_SENT, 0, 0);
+        List<Object> packets = new ArrayList<>();
+        for (Update update : updates)
+            if (update != null && update.world == viewer.getWorld()) packets.addAll(update.packets);
+        if (packets.isEmpty()) return new DeliveryResult(DeliveryStatus.NOT_SENT, 0, 0);
+        return backend.sendWithOutcome(viewer, packets);
+    }
+
+    /**
      * Moves the existing ID without respawning. Locations must stay in the model's world.
      */
     public Update move(Location destination) {
@@ -109,10 +158,84 @@ public final class PacketDisplay {
         try {
             Location point = nativeLocation(destination);
             transport.position.invoke(handle, point.getX(), point.getY(), point.getZ(), point.getYaw(), point.getPitch());
+            Object packet = transport.teleport(handle, getEntityId());
             location = destination.clone();
             spawnDirty = true;
-            return new Update(world, Collections.singletonList(transport.teleport(handle, getEntityId())));
-        } catch (ReflectiveOperationException error) { throw new IllegalStateException("Cannot move packet display", error); }
+            return new Update(world, Collections.singletonList(packet));
+        } catch (ReflectiveOperationException error) {
+            restorePosition(error);
+            throw new IllegalStateException("Cannot move packet display", error);
+        } catch (RuntimeException failure) {
+            restorePosition(failure);
+            throw failure;
+        }
+    }
+
+    /**
+     * Moves a modern display and applies a uniform scale with client interpolation. Legacy armor-stand displays
+     * support movement only; non-default scale or interpolation is rejected instead of silently ignored.
+     */
+    public Update transform(Location destination, float scale, int interpolation) {
+        requireThread();
+        validate(destination);
+        if (destination.getWorld() != world) throw new IllegalArgumentException("Display updates cannot change worlds");
+        if (!Float.isFinite(scale) || scale < 0.05f || scale > 4 || interpolation < 0 || interpolation > 20)
+            throw new IllegalArgumentException("Display transform");
+        if (!modern && (scale != 1 || interpolation != 0))
+            throw new UnsupportedOperationException("Display transforms require modern display entities");
+        boolean transformChanged = modern && (this.scale != scale || this.interpolation != interpolation);
+        float previousScale = this.scale;
+        int previousInterpolation = this.interpolation;
+        Location previousLocation = location.clone();
+        if (transformChanged) {
+            if (transport.setTransformation == null || transport.setInterpolationDuration == null)
+                throw new UnsupportedOperationException("Display transforms are unavailable");
+            try {
+                applyTransform(scale, interpolation);
+            } catch (ReflectiveOperationException error) {
+                restoreTransform(previousScale, previousInterpolation, error);
+                throw new IllegalStateException("Cannot prepare display transform", error);
+            }
+        }
+        Update movement;
+        try {
+            movement = move(destination);
+        } catch (RuntimeException failure) {
+            if (transformChanged) restoreTransform(previousScale, previousInterpolation, failure);
+            throw failure;
+        }
+        if (!transformChanged) return movement;
+        this.scale = scale;
+        this.interpolation = interpolation;
+        spawnDirty = true;
+        try {
+            List<Object> packets = new ArrayList<>(movement.packets());
+            packets.add(transport.metadata(handle, getEntityId(), false));
+            return packets.isEmpty() ? unchanged : new Update(world, packets);
+        } catch (ReflectiveOperationException error) {
+            this.scale = previousScale;
+            this.interpolation = previousInterpolation;
+            restoreTransform(previousScale, previousInterpolation, error);
+            try {
+                move(previousLocation);
+            } catch (RuntimeException restoreFailure) {
+                error.addSuppressed(restoreFailure);
+            }
+            throw new IllegalStateException("Cannot prepare display transform metadata", error);
+        }
+    }
+
+    private void applyTransform(float scale, int interpolation) throws ReflectiveOperationException {
+        transport.setTransformation.invoke(entity, transport.transformation(scale));
+        transport.setInterpolationDuration.invoke(entity, interpolation);
+    }
+
+    private void restoreTransform(float scale, int interpolation, Throwable failure) {
+        try {
+            applyTransform(scale, interpolation);
+        } catch (ReflectiveOperationException restoreFailure) {
+            failure.addSuppressed(restoreFailure);
+        }
     }
 
     public Update text(String value) {
@@ -143,6 +266,61 @@ public final class PacketDisplay {
 
     private Location nativeLocation(Location point) { return modern ? point.clone() : point.clone().subtract(0, item ? 1.2 : 0.5, 0); }
 
+    private void restorePosition(Throwable failure) {
+        try {
+            Location point = nativeLocation(location);
+            transport.position.invoke(handle, point.getX(), point.getY(), point.getZ(), point.getYaw(), point.getPitch());
+        } catch (ReflectiveOperationException restoreFailure) {
+            failure.addSuppressed(restoreFailure);
+        }
+    }
+
+    public enum DeliveryStatus {NOT_SENT, QUEUED, UNKNOWN}
+
+    /**
+     * QUEUED reports local connection acceptance, not client receipt or rendering.
+     */
+    public static final class DeliveryResult {
+        private final DeliveryStatus status;
+        private final int attemptedPackets;
+        private final int acceptedPackets;
+
+        private DeliveryResult(DeliveryStatus status, int attemptedPackets, int acceptedPackets) {
+            this.status = Objects.requireNonNull(status, "status");
+            if (attemptedPackets < 0 || acceptedPackets < 0 || acceptedPackets > attemptedPackets)
+                throw new IllegalArgumentException("packet counts");
+            if (status == DeliveryStatus.NOT_SENT && (attemptedPackets != 0 || acceptedPackets != 0)
+                    || status == DeliveryStatus.QUEUED && attemptedPackets != acceptedPackets)
+                throw new IllegalArgumentException("delivery outcome");
+            this.attemptedPackets = attemptedPackets;
+            this.acceptedPackets = acceptedPackets;
+        }
+
+        public static DeliveryResult notSent() {
+            return new DeliveryResult(DeliveryStatus.NOT_SENT, 0, 0);
+        }
+
+        public static DeliveryResult queued(int packets) {
+            return new DeliveryResult(DeliveryStatus.QUEUED, packets, packets);
+        }
+
+        public static DeliveryResult unknown(int attempted, int accepted) {
+            return new DeliveryResult(DeliveryStatus.UNKNOWN, attempted, accepted);
+        }
+
+        public DeliveryStatus status() {
+            return status;
+        }
+
+        public int attemptedPackets() {
+            return attemptedPackets;
+        }
+
+        public int acceptedPackets() {
+            return acceptedPackets;
+        }
+    }
+
     /**
      * Immutable prepared packets, reusable across viewers. Packet data never depends on a viewer's state.
      */
@@ -150,21 +328,16 @@ public final class PacketDisplay {
         private final World world;
         private final List<Object> packets;
         private Update(World world, List<Object> packets) { this.world = world; this.packets = Collections.unmodifiableList(new ArrayList<>(packets)); }
-        public int packetCount() { return packets.size(); }
-    }
+        public int packetCount() { return packets.size();
+        }
 
-    /**
-     * Sends one ordered group to this viewer. Modern servers use bundle packets; old servers send the same ordered packets.
-     * Offline viewers and updates for a different world are skipped. Groups are split below the protocol's bundle limit.
-     */
-    public static void send(Player viewer, Collection<Update> updates) {
-        requireThread(); Objects.requireNonNull(updates, "updates");
-        if (viewer == null || !viewer.isOnline() || backend == null) return;
-        List<Object> packets = new ArrayList<>();
-        for (Update update : updates) if (update != null && update.world == viewer.getWorld()) packets.addAll(update.packets);
-        if (packets.isEmpty()) return;
-        try { backend.send(viewer, packets); }
-        catch (ReflectiveOperationException error) { throw new IllegalStateException("Cannot send packet display updates", error); }
+        public List<Object> packets() {
+            return packets;
+        }
+
+        public World world() {
+            return world;
+        }
     }
 
     private static void requireThread() { if (!Bukkit.isPrimaryThread()) throw new IllegalStateException("Packet displays must be used on the server thread"); }
@@ -185,6 +358,8 @@ public final class PacketDisplay {
         final Class<?> itemDisplay, textDisplay;
         final Constructor<?> equipment;
         final Method itemCopy, pair;
+        final Method setTransformation, setInterpolationDuration;
+        final Constructor<?> transformation, vector3f, quaternionf;
         final Object head;
         final Constructor<?> legacyWatcher;
         final Method legacyValues, legacyRegister, legacyIndex;
@@ -238,6 +413,25 @@ public final class PacketDisplay {
             Class<?> packet = type("net.minecraft.network.protocol.Packet", legacy + "Packet");
             send = method(connection.getType(), new String[]{"send", "sendPacket", "a"}, packet);
             itemDisplay = optional("org.bukkit.entity.ItemDisplay"); textDisplay = optional("org.bukkit.entity.TextDisplay");
+            Class<?> transformType = optional("org.bukkit.util.Transformation");
+            Class<?> vectorType = optional("org.joml.Vector3f");
+            Class<?> quaternionType = optional("org.joml.Quaternionf");
+            Class<?> displayType = optional("org.bukkit.entity.Display");
+            Constructor<?> transformCtor = null, vectorCtor = null, quaternionCtor = null;
+            Method transformMethod = null, interpolationMethod = null;
+            if (transformType != null && vectorType != null && quaternionType != null && displayType != null) try {
+                transformCtor = transformType.getConstructor(vectorType, quaternionType, vectorType, quaternionType);
+                vectorCtor = vectorType.getConstructor(float.class, float.class, float.class);
+                quaternionCtor = quaternionType.getConstructor(float.class, float.class, float.class, float.class);
+                transformMethod = displayType.getMethod("setTransformation", transformType);
+                interpolationMethod = displayType.getMethod("setInterpolationDuration", int.class);
+            } catch (NoSuchMethodException ignored) {
+            }
+            transformation = transformCtor;
+            vector3f = vectorCtor;
+            quaternionf = quaternionCtor;
+            setTransformation = transformMethod;
+            setInterpolationDuration = interpolationMethod;
             Class<?> eq = type("net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket", "net.minecraft.network.protocol.game.PacketPlayOutEntityEquipment", legacy + "PacketPlayOutEntityEquipment");
             Constructor<?> eqCtor = constructor(eq, int.class, List.class);
             Class<?> slot = optional("net.minecraft.world.entity.EquipmentSlot", "net.minecraft.world.entity.EnumItemSlot", legacy + "EnumItemSlot");
@@ -250,7 +444,16 @@ public final class PacketDisplay {
             pair = eqCtor == null ? null : Class.forName("com.mojang.datafixers.util.Pair").getMethod("of", Object.class, Object.class);
         }
 
-        Class<?> displayClass(boolean item) { Class<?> type = item ? itemDisplay : textDisplay; return type == null ? ArmorStand.class : type; }
+        Class<?> displayClass(boolean item) { Class<?> type = item ? itemDisplay : textDisplay; return type == null ? ArmorStand.class : type;
+        }
+
+        Object transformation(float scale) throws ReflectiveOperationException {
+            if (transformation == null) throw new UnsupportedOperationException("Display transforms are unavailable");
+            Object zero = vector3f.newInstance(0f, 0f, 0f);
+            Object identity = quaternionf.newInstance(0f, 0f, 0f, 1f);
+            Object size = vector3f.newInstance(scale, scale, scale);
+            return transformation.newInstance(zero, identity, size, identity);
+        }
         Object spawn(Object handle, Entity entity, Location point, boolean modern) throws ReflectiveOperationException {
             Constructor<?> ctor = !modern && spawnLiving != null ? spawnLiving : spawnModern;
             if (ctor == null) throw new NoSuchMethodException("Entity spawn packet");
@@ -295,6 +498,28 @@ public final class PacketDisplay {
             Object target = connection.get(playerHandle.invoke(viewer));
             if (bundle == null) for (Object packet : packets) send.invoke(target, packet);
             else for (int offset = 0; offset < packets.size(); offset += 1024) send.invoke(target, bundle.newInstance(new ArrayList<>(packets.subList(offset, Math.min(offset + 1024, packets.size())))));
+        }
+
+        DeliveryResult sendWithOutcome(Player viewer, List<Object> packets) {
+            int attempted = 0;
+            int accepted = 0;
+            try {
+                Object target = connection.get(playerHandle.invoke(viewer));
+                int groupLimit = bundle == null ? 1 : 1024;
+                while (accepted < packets.size()) {
+                    int end = Math.min(accepted + groupLimit, packets.size());
+                    List<Object> group = packets.subList(accepted, end);
+                    Object outgoing = bundle == null ? group.get(0) : bundle.newInstance(new ArrayList<>(group));
+                    attempted += group.size();
+                    send.invoke(target, outgoing);
+                    accepted += group.size();
+                }
+                return new DeliveryResult(DeliveryStatus.QUEUED, attempted, accepted);
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                return attempted == 0
+                        ? new DeliveryResult(DeliveryStatus.NOT_SENT, 0, 0)
+                        : new DeliveryResult(DeliveryStatus.UNKNOWN, attempted, accepted);
+            }
         }
     }
 
